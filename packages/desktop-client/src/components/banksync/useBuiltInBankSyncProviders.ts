@@ -10,10 +10,12 @@ import type {
 import type { SyncServerSimpleFinAccount } from '@actual-app/core/types/models/simplefin';
 
 import { authorizeBank as authorizeEnableBanking } from '#enablebanking';
+import { authorizeBank as authorizeFints } from '#fints';
 import { authorizeBank } from '#gocardless';
 import { useAkahuStatus } from '#hooks/useAkahuStatus';
 import { useCurrentAccess } from '#hooks/useCurrentAccess';
 import { useEnableBankingStatus } from '#hooks/useEnableBankingStatus';
+import { useFintsStatus } from '#hooks/useFintsStatus';
 import { useGoCardlessStatus } from '#hooks/useGoCardlessStatus';
 import { usePluggyAiStatus } from '#hooks/usePluggyAiStatus';
 import { useSimpleFinStatus } from '#hooks/useSimpleFinStatus';
@@ -122,6 +124,7 @@ export function useBuiltInBankSyncProviders({
   const { configuredAkahu } = useAkahuStatus();
   const { configuredEnableBanking, isLoading: isEnableBankingLoading } =
     useEnableBankingStatus();
+  const { configuredFints, isLoading: isFintsLoading } = useFintsStatus();
 
   const [isGoCardlessSetupComplete, setIsGoCardlessSetupComplete] = useState<
     boolean | null
@@ -140,6 +143,16 @@ export function useBuiltInBankSyncProviders({
   if (configuredEnableBanking !== prevConfiguredEnableBanking) {
     setPrevConfiguredEnableBanking(configuredEnableBanking);
     setIsEnableBankingSetupComplete(configuredEnableBanking);
+  }
+
+  const [isFintsSetupComplete, setIsFintsSetupComplete] = useState<
+    boolean | null
+  >(configuredFints);
+  const [prevConfiguredFints, setPrevConfiguredFints] =
+    useState(configuredFints);
+  if (configuredFints !== prevConfiguredFints) {
+    setPrevConfiguredFints(configuredFints);
+    setIsFintsSetupComplete(configuredFints);
   }
 
   const [isAkahuSetupComplete, setIsAkahuSetupComplete] = useState<
@@ -210,6 +223,19 @@ export function useBuiltInBankSyncProviders({
           name: 'enablebanking-init',
           options: {
             onSuccess: () => setIsEnableBankingSetupComplete(true),
+          },
+        },
+      }),
+    );
+  }, [dispatch]);
+
+  const onFintsInit = useCallback(() => {
+    dispatch(
+      pushModal({
+        modal: {
+          name: 'fints-init',
+          options: {
+            onSuccess: () => setIsFintsSetupComplete(true),
           },
         },
       }),
@@ -370,6 +396,21 @@ export function useBuiltInBankSyncProviders({
     }
   }, [notifyResetFailure]);
 
+  const onFintsReset = useCallback(async () => {
+    try {
+      await ensureSuccessResponse(
+        await send('secret-set', {
+          name: 'fints_credentials',
+          value: null,
+        }),
+        'Failed to clear FinTS credentials',
+      );
+      setIsFintsSetupComplete(false);
+    } catch (error) {
+      notifyResetFailure('FinTS', error);
+    }
+  }, [notifyResetFailure]);
+
   const onAkahuReset = useCallback(async () => {
     try {
       await ensureSuccessResponse(
@@ -506,6 +547,29 @@ export function useBuiltInBankSyncProviders({
     t,
     upgradingAccountId,
   ]);
+
+  const onConnectFints = useCallback(async () => {
+    if (!isFintsSetupComplete) {
+      onFintsInit();
+      return;
+    }
+
+    try {
+      await authorizeFints(dispatch, upgradingAccountId);
+    } catch (error) {
+      dispatch(
+        addNotification({
+          notification: {
+            type: 'error',
+            title: t('Error when trying to contact the bank over FinTS'),
+            message: error instanceof Error ? error.message : String(error),
+            timeout: 5000,
+          },
+        }),
+      );
+      onFintsInit();
+    }
+  }, [dispatch, isFintsSetupComplete, onFintsInit, t, upgradingAccountId]);
 
   const onConnectPluggyAi = useCallback(async () => {
     if (!pluggyAiStatus.configured) {
@@ -659,6 +723,7 @@ export function useBuiltInBankSyncProviders({
     pluggyai: Boolean(pluggyAiStatus.configured),
     enableBanking: Boolean(isEnableBankingSetupComplete),
     akahu: Boolean(isAkahuSetupComplete),
+    fints: Boolean(isFintsSetupComplete),
   } satisfies Record<BankSyncProviders, boolean>;
 
   const providers = useMemo<BuiltInBankSyncProviderState[]>(() => {
@@ -751,6 +816,22 @@ export function useBuiltInBankSyncProviders({
       onReset: onEnableBankingReset,
     });
 
+    baseProviders.push({
+      id: 'fints',
+      displayName: 'FinTS',
+      description: t(
+        'Link a German bank account over FinTS (HBCI) with PIN/TAN.',
+      ),
+      isConfigured: configuredProviders.fints,
+      credentialSource: 'global',
+      supportsPerBudgetFile: false,
+      canConfigure: canConfigureProviders,
+      isLoading: isFintsLoading,
+      onConfigure: onFintsInit,
+      onLink: onConnectFints,
+      onReset: onFintsReset,
+    });
+
     return baseProviders;
   }, [
     canConfigureProviders,
@@ -761,14 +842,17 @@ export function useBuiltInBankSyncProviders({
     configuredProviders.pluggyai,
     configuredProviders.simpleFin,
     configuredProviders.akahu,
+    configuredProviders.fints,
     pluggyAiStatus,
     simpleFinStatus,
     syncServerStatus,
     isEnableBankingLoading,
+    isFintsLoading,
     loadingSimpleFinAccounts,
     loadingAkahuAccounts,
     onConnectAkahu,
     onConnectEnableBanking,
+    onConnectFints,
     onConnectGoCardless,
     onConnectPluggyAi,
     onConnectSimpleFin,
@@ -776,6 +860,8 @@ export function useBuiltInBankSyncProviders({
     onAkahuReset,
     onEnableBankingInit,
     onEnableBankingReset,
+    onFintsInit,
+    onFintsReset,
     onGoCardlessInit,
     onGoCardlessReset,
     onPluggyAiInit,

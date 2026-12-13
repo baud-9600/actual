@@ -180,6 +180,21 @@ export type Modal =
       };
     }
   | {
+      name: 'fints-init';
+      options: {
+        onSuccess: () => void;
+      };
+    }
+  | {
+      name: 'fints-tan';
+      options: {
+        accountId: string;
+        challenge: string;
+        tanReference: string;
+        onSuccess?: () => void;
+      };
+    }
+  | {
       name: 'enablebanking-external-msg';
       options: {
         onMoveExternal: (arg: {

@@ -7,6 +7,7 @@ import { SvgExclamationOutline } from '@actual-app/components/icons/v1';
 import { Popover } from '@actual-app/components/popover';
 import { theme } from '@actual-app/components/theme';
 import { View } from '@actual-app/components/view';
+import { send } from '@actual-app/core/platform/client/connection';
 import type { AccountEntity } from '@actual-app/core/types/models';
 
 import { useUnlinkAccountMutation } from '#accounts';
@@ -56,6 +57,11 @@ function useErrorMessage() {
 
       case 'TIMED_OUT':
         return t('The request timed out. Please try again later.');
+
+      case 'TAN_REQUIRED':
+        return t(
+          'The bank asks for a TAN before it releases this statement. Sync the account to enter it.',
+        );
 
       case 'SERVER_DOWN':
         return t(
@@ -122,6 +128,19 @@ export function AccountSyncCheck() {
           void authorizeEnableBanking(dispatch);
         } else if (acc.account_sync_source === 'goCardless') {
           void authorizeGoCardless(dispatch);
+        } else if (acc.account_sync_source === 'fints') {
+          dispatch(
+            pushModal({
+              modal: {
+                name: 'fints-init',
+                options: {
+                  onSuccess: () => {
+                    void send('accounts-bank-sync', { ids: [acc.id] });
+                  },
+                },
+              },
+            }),
+          );
         }
       }
     },

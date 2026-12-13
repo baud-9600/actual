@@ -1,12 +1,23 @@
+import { createHash } from 'node:crypto';
+
 import createDebug from 'debug';
+import type {
+  BankAccount,
+  ClientResponse,
+  FinTSClient,
+  FinTSConfig,
+  StatementResponse,
+  Transaction as StatementTransaction,
+} from 'lib-fints';
 
 const debug = createDebug('actual:fints:service');
 
 /**
  * FinTS (HBCI) over PIN/TAN, the German online banking protocol.
  *
- * The library is loaded lazily: it is only needed once a user configures the
- * provider, and `lib-fints` is ESM-only while this package is CommonJS.
+ * `lib-fints` is loaded lazily: it is only needed once a user configures the
+ * provider, and keeping the import out of the module graph lets the server
+ * start without it.
  */
 export type FintsCredentials = {
   bankUrl: string;
@@ -15,59 +26,101 @@ export type FintsCredentials = {
   pin: string;
   productId: string;
   productVersion?: string;
+  /** FinTS TAN method id, e.g. 962 for SmartTAN manual. */
   tanMethod?: string;
 };
 
 export type FintsAccount = {
+  /** Stable id stored as `accounts.account_id`. */
   uid: string;
   iban?: string;
-  accountNumber?: string;
-  type?: string;
+  accountNumber: string;
+  name: string;
+  institution: string;
+  type: string;
   currency?: string;
-  name?: string;
 };
 
+/** The shape `normalizeBankSyncTransactions` in loot-core consumes. */
 export type FintsTransaction = {
-  entry_reference?: string;
-  booking_date?: string;
-  value_date?: string;
-  amount: { amount: string; currency: string };
-  credit_debit_indicator?: 'CRDT' | 'DBIT';
-  creditor?: { name?: string } | null;
-  debtor?: { name?: string } | null;
-  remittance_information?: string[];
-  status?: 'BOOK' | 'PDNG';
+  transactionId: string;
+  date: string;
+  valueDate: string;
+  payeeName: string;
+  notes: string;
+  amount: number;
+  transactionAmount: { amount: string; currency: string };
+  booked: true;
+  bankReference?: string;
 };
 
 export type TanChallenge = {
   tanReference: string;
   challenge: string;
-  /** Set for decoupled procedures: poll instead of asking the user. */
+  /** Set for decoupled procedures: the bank approves in its own app. */
   decoupled: boolean;
+};
+
+export type FintsTransactionsResult = {
+  transactions: FintsTransaction[];
+  /** Balance after the newest statement, in cents, or null. */
+  startingBalance: number | null;
 };
 
 export class FintsError extends Error {}
 
+type FinTsLibrary = {
+  FinTSConfig: {
+    forFirstTimeUse(
+      productId: string,
+      productVersion: string,
+      url: string,
+      bankId: string,
+      userId?: string,
+      pin?: string,
+      customerId?: string,
+      countryCode?: number,
+    ): FinTSConfig;
+  };
+  FinTSClient: new (config: FinTSConfig) => FinTSClient;
+};
+
+type PendingTan = {
+  kind: 'statements' | 'synchronize';
+  accountUid?: string;
+};
+
 /**
- * One configured bank access. A session keeps the TAN challenge that the bank
+ * One configured bank access. A session keeps the TAN challenge the bank
  * returned, because continuing it is the only way to finish the dialog.
  */
 export class FintsService {
-  // lib-fints has no type declarations for the shapes we touch; keeping the
-  // client loosely typed avoids pinning the build to a library internals change.
-  private client: any = null;
-  private pending: Map<string, any> = new Map();
+  private client: FinTSClient | null = null;
+  private lib: FinTsLibrary | null = null;
+  private pending: Map<string, PendingTan> = new Map();
 
   constructor(private credentials: FintsCredentials) {}
 
-  private async loadLibrary(): Promise<any> {
+  private async loadLibrary(): Promise<FinTsLibrary> {
+    if (this.lib) {
+      return this.lib;
+    }
     try {
-      return await import('lib-fints');
+      this.lib = await import('lib-fints');
+      return this.lib;
     } catch (error) {
       throw new FintsError(
         `lib-fints is not installed: ${error instanceof Error ? error.message : error}`,
       );
     }
+  }
+
+  /** The connected client, or an error naming the missing dialog. */
+  private get bank(): FinTSClient {
+    if (!this.client) {
+      throw new FintsError('the FinTS client is not connected');
+    }
+    return this.client;
   }
 
   async connect(): Promise<void> {
@@ -83,49 +136,72 @@ export class FintsService {
       this.credentials.userId,
       this.credentials.pin,
     );
-    this.client = new lib.FinTSClient(config);
+    const client = new lib.FinTSClient(config);
+    this.client = client;
 
-    const first = await this.client.synchronize();
-    this.assert(first, 'synchronize');
-
-    const methods: number[] = this.client.config.availableTanMethodIds ?? [];
-    const wanted = this.credentials.tanMethod;
-    const chosen =
-      wanted != null
-        ? methods.find(id => String(id) === String(wanted))
-        : methods.length === 1
-          ? methods[0]
-          : undefined;
-    if (chosen == null) {
+    const first = await client.synchronize();
+    if (first.requiresTan) {
+      this.rememberTan(first, { kind: 'synchronize' });
       throw new FintsError(
-        `TAN method not available, bank offers: ${methods.join(', ') || 'none'}`,
+        `The bank asks for a TAN to register this client: ${
+          first.tanChallenge ?? 'no challenge text'
+        }`,
       );
     }
-    this.client.selectTanMethod(chosen);
-    const second = await this.client.synchronize();
-    this.assert(second, 'synchronize');
-  }
+    this.assert(first, 'synchronize');
 
-  private assert(response: any, what: string): void {
-    if (!response?.success) {
-      const answers = (response?.bankAnswers ?? [])
-        .map((answer: any) => `${answer.code} ${answer.text}`)
-        .join('; ');
-      throw new FintsError(`${what} failed: ${answers || 'unknown error'}`);
+    const methods = client.config.availableTanMethods;
+    const wanted = this.credentials.tanMethod;
+    if (wanted != null) {
+      const match = methods.find(entry => String(entry.id) === String(wanted));
+      if (!match) {
+        throw new FintsError(
+          `TAN method ${wanted} is not available, the bank offers: ${
+            methods.map(entry => `${entry.id} (${entry.name})`).join(', ') ||
+            'none'
+          }`,
+        );
+      }
+      client.config.selectTanMethod(match.id);
+    } else if (methods.length === 1 && methods[0]) {
+      client.config.selectTanMethod(methods[0].id);
     }
   }
 
   async accounts(): Promise<FintsAccount[]> {
     await this.connect();
-    const info = this.client.getInformation?.() ?? {};
-    return (info.accounts ?? []).map((account: any) => ({
-      uid: String(account.account_number ?? account.iban),
-      iban: account.iban,
-      accountNumber: account.account_number,
-      type: String(account.type ?? ''),
+    const accounts =
+      this.bank.config.bankingInformation.upd?.bankAccounts ?? [];
+    return accounts.map(account => this.describe(account));
+  }
+
+  private describe(account: BankAccount): FintsAccount {
+    const accountNumber = String(account.accountNumber ?? account.iban ?? '');
+    return {
+      uid: account.iban ? String(account.iban) : accountNumber,
+      iban: account.iban ? String(account.iban) : undefined,
+      accountNumber,
+      name:
+        String(account.product ?? '').trim() ||
+        String(account.iban ?? accountNumber),
+      // FinTS does not report a display name for the bank; the bank code is
+      // the stable, honest identifier we have.
+      institution: this.credentials.bankId,
+      type: String(account.accountType ?? ''),
       currency: account.currency,
-      name: account.product_name,
-    }));
+    };
+  }
+
+  private findAccount(accountUid: string): BankAccount {
+    const accounts =
+      this.bank.config.bankingInformation.upd?.bankAccounts ?? [];
+    const account = accounts.find(
+      entry => this.describe(entry).uid === accountUid,
+    );
+    if (!account) {
+      throw new FintsError(`account ${accountUid} is not known to the bank`);
+    }
+    return account;
   }
 
   /**
@@ -137,74 +213,179 @@ export class FintsService {
     accountUid: string,
     from: string,
     to: string,
-  ): Promise<{ transactions: FintsTransaction[] } | { tan: TanChallenge }> {
+  ): Promise<FintsTransactionsResult | { tan: TanChallenge }> {
     await this.connect();
-    const account = (await this.accounts()).find(entry => entry.uid === accountUid);
-    if (!account) {
-      throw new FintsError(`account ${accountUid} is not known to the bank`);
-    }
+    const account = this.findAccount(accountUid);
 
-    const response = await this.client.getAccountStatements(
-      account.uid,
-      new Date(from),
-      new Date(to),
-    );
+    const response = await this.statementsFor(account, from, to);
+    if (response.requiresTan) {
+      this.rememberTan(response, { kind: 'statements', accountUid });
+      return { tan: this.challenge(response) };
+    }
     return this.interpret(response, accountUid);
   }
 
-  async submitTan(tanReference: string, tan: string): Promise<any> {
+  private statementsFor(
+    account: BankAccount,
+    from: string,
+    to: string,
+  ): Promise<StatementResponse> {
+    const start = new Date(`${from}T00:00:00Z`);
+    const end = new Date(`${to}T23:59:59Z`);
+    const isCreditCard = /creditcard/i.test(String(account.accountType ?? ''));
+    if (isCreditCard && this.bank.canGetCreditCardStatements(account)) {
+      return this.bank.getCreditCardStatements(account, start, end);
+    }
+    if (this.bank.canGetAccountStatements(account)) {
+      return this.bank.getAccountStatements(account, start, end);
+    }
+    throw new FintsError(
+      `the bank does not offer statements for ${this.describe(account).uid}`,
+    );
+  }
+
+  async submitTan(
+    tanReference: string,
+    tan: string,
+  ): Promise<
+    { continued: true } | FintsTransactionsResult | { tan: TanChallenge }
+  > {
     const pending = this.pending.get(tanReference);
     if (!pending) {
       throw new FintsError('unknown TAN reference');
     }
-    const response = await this.client.getAccountStatementsWithTan(
+    this.pending.delete(tanReference);
+
+    if (pending.kind === 'synchronize') {
+      const response = await this.bank.synchronizeWithTan(
+        tanReference,
+        tan || undefined,
+      );
+      this.assert(response, 'synchronize');
+      // The dialog is complete now; the caller retries the request that
+      // triggered it, and connect() sees the populated configuration.
+      return { continued: true };
+    }
+
+    if (!pending.accountUid) {
+      throw new FintsError('the pending TAN has no account');
+    }
+    const response = await this.bank.getAccountStatementsWithTan(
       tanReference,
       tan || undefined,
     );
+    if (response.requiresTan) {
+      this.rememberTan(response, pending);
+      return { tan: this.challenge(response) };
+    }
     return this.interpret(response, pending.accountUid);
   }
 
-  private interpret(
-    response: any,
-    accountUid: string,
-  ): { transactions: FintsTransaction[] } | { tan: TanChallenge } {
-    if (response?.requiresTan) {
-      const tanReference = String(response.tanReference ?? '');
-      this.pending.set(tanReference, { accountUid });
-      debug('TAN required for account %s', accountUid);
-      return {
-        tan: {
-          tanReference,
-          challenge: String(response.tanChallenge ?? ''),
-          decoupled: false,
-        },
-      };
+  private rememberTan(response: ClientResponse, pending: PendingTan): void {
+    const tanReference = String(response.tanReference ?? '');
+    if (!tanReference) {
+      throw new FintsError('the bank asked for a TAN without a reference');
     }
+    this.pending.set(tanReference, pending);
+    debug('TAN required (%s)', pending.kind);
+  }
+
+  private challenge(response: ClientResponse): TanChallenge {
+    return {
+      tanReference: String(response.tanReference ?? ''),
+      challenge: String(response.tanChallenge ?? ''),
+      decoupled: false,
+    };
+  }
+
+  private assert(response: ClientResponse, what: string): void {
+    if (!response.success) {
+      const answers = response.bankAnswers
+        .map(answer => `${answer.code} ${answer.text}`)
+        .join('; ');
+      throw new FintsError(`${what} failed: ${answers || 'unknown error'}`);
+    }
+  }
+
+  private interpret(
+    response: StatementResponse,
+    accountUid: string,
+  ): FintsTransactionsResult {
     this.assert(response, 'statement fetch');
 
     const transactions: FintsTransaction[] = [];
-    for (const statement of response.statements ?? []) {
-      for (const entry of statement.transactions ?? []) {
-        const date = entry.entryDate ?? entry.valueDate;
-        const iso = date instanceof Date ? date.toISOString().slice(0, 10) : '';
+    let newest: { date: number; value: number } | null = null;
+
+    for (const statement of response.statements) {
+      const closing = statement.closingBalance;
+      if (closing?.date) {
+        const stamp = new Date(closing.date).getTime();
+        if (!newest || stamp > newest.date) {
+          newest = { date: stamp, value: Number(closing.value) };
+        }
+      }
+
+      for (const entry of statement.transactions) {
+        const booking = entry.entryDate ?? entry.valueDate;
+        const iso = this.isoDate(booking);
+        const amount = Number(entry.amount ?? 0);
+        const reference = this.referenceFor(accountUid, entry, iso, amount);
         transactions.push({
-          entry_reference: entry.bankReference || entry.e2eReference || undefined,
-          booking_date: iso,
-          value_date: iso,
-          amount: {
-            amount: String(entry.amount ?? '0'),
-            currency: 'EUR',
-          },
-          credit_debit_indicator: Number(entry.amount) < 0 ? 'DBIT' : 'CRDT',
-          creditor: entry.remoteName ? { name: entry.remoteName } : null,
-          debtor: null,
-          remittance_information: [entry.purpose, entry.additionalInformation]
+          transactionId: reference,
+          date: iso,
+          valueDate: this.isoDate(entry.valueDate ?? booking),
+          payeeName: String(entry.remoteName ?? '').trim() || 'Unknown',
+          notes: [entry.purpose, entry.additionalInformation]
             .filter(Boolean)
-            .map(String),
-          status: 'BOOK',
+            .join(' ')
+            .trim(),
+          amount,
+          transactionAmount: { amount: String(amount), currency: 'EUR' },
+          booked: true,
+          bankReference: entry.bankReference || undefined,
         });
       }
     }
-    return { transactions };
+
+    return {
+      transactions,
+      startingBalance: newest === null ? null : Math.round(newest.value * 100),
+    };
+  }
+
+  /**
+   * The bank reference is the only stable identity a booking has. Some banks
+   * leave it empty, so fall back to a hash of the fields that make the booking
+   * unique; it stays the same across syncs, which is what reconciliation needs.
+   */
+  private referenceFor(
+    accountUid: string,
+    entry: StatementTransaction,
+    iso: string,
+    amount: number,
+  ): string {
+    const reference = String(entry.bankReference ?? '').trim();
+    if (reference) {
+      return reference;
+    }
+    const e2e = String(entry.e2eReference ?? '').trim();
+    if (e2e) {
+      return e2e;
+    }
+    const seed = [
+      accountUid,
+      iso,
+      String(amount),
+      String(entry.purpose ?? ''),
+      String(entry.remoteName ?? ''),
+    ].join('|');
+    return `fints-${createHash('sha1').update(seed).digest('hex')}`;
+  }
+
+  private isoDate(value: Date | undefined): string {
+    if (value instanceof Date && !Number.isNaN(value.getTime())) {
+      return value.toISOString().slice(0, 10);
+    }
+    return '';
   }
 }

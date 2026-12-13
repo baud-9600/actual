@@ -1,7 +1,7 @@
 # FinTS (HBCI) as a bank sync provider
 
-Work in progress on branch `mk`. The goal is to make German PIN/TAN banking a
-first-class sync provider inside Actual, so no external importer is needed.
+Branch `mk`. German PIN/TAN banking as a first-class sync provider inside
+Actual, so no external importer is needed.
 
 ## Why this belongs here
 
@@ -14,45 +14,70 @@ writes rows through `actualpy`, which means it has to re-implement what
 - rules, transfers and split handling run before anything is stored
 
 As a provider, FinTS transactions go through `reconcileTransactions` like every
-other bank, and the whole matching question disappears.
+other bank, and the whole matching question disappears. The bank reference
+becomes `transactionId` → `imported_id`, so a booking is found exactly on the
+next sync; a row the user typed by hand is found by the fuzzy pass.
 
 ## What exists on this branch
 
 `packages/sync-server/src/app-fints/`
 
 - `services/fints-service.ts` — wraps `lib-fints`: dialog setup, TAN method
-  selection, statement fetch, TAN continuation. Amounts and dates are mapped to
-  the same shape the Enable Banking provider uses.
+  selection, statement fetch (account and credit card), balance from the newest
+  statement's closing balance, and TAN continuation. Transactions are mapped to
+  the shape `normalizeBankSyncTransactions` consumes, with the bank reference
+  as `transactionId` and a stable hash as fallback.
 - `app-fints.ts` — routes: `POST /fints/status`, `/configure` (admin only),
   `/accounts`, `/transactions`, `/tan`.
 - `#services/secrets-service` gained `fints_credentials`, stored as one JSON
-  blob because all five fields belong together.
+  blob because all fields belong together.
 - `app.ts` mounts the router under `/fints`; `package.json` depends on
-  `lib-fints@^1.6.0`.
+  `lib-fints@^1.7.0`.
 
-## What is still missing
+`packages/loot-core`
 
-1. **Desktop client.** A provider entry in `useBuiltInBankSyncProviders`, a
-   setup modal for the credentials (bank URL, BLZ, VR-NetKey, PIN, product id)
-   and a TAN modal for `{ tanReference, challenge }`. Until that exists the
-   routes can only be driven by hand.
-2. **Bank adapter.** `app-enablebanking/banks/*` normalizes ASPSP quirks. FinTS
-   needs the same for Atruvia: the bank reference is `AcctSvcrRef`, the purpose
-   is split across `purpose` and `additionalInformation`, and credit card
-   accounts arrive through a separate command.
-3. **Balance.** `getAccountBalance` is wired in `lib-fints` but not exposed yet;
-   the client shows it on the account page.
-4. **Tests.** None of the above has run against a bank yet.
+- `types/models/fints.ts` — account and challenge types.
+- `SYNC_PROVIDERS` gained `fints`.
+- `server/accounts/app.ts` — `fints-status`, `fints-configure`,
+  `fints-accounts`, `fints-accounts-link`, `fints-submit-tan`.
+- `server/accounts/sync.ts` — `downloadFintsTransactions` and the provider
+  dispatch. A TAN requirement is surfaced as a `BankSyncError` with category
+  `TAN_REQUIRED`, carrying the challenge in `reason` and the reference in
+  `code`.
+- The sync window for FinTS is capped at 80 days, because the bank demands SCA
+  once a request reaches further back than roughly 90 days.
+
+`packages/desktop-client`
+
+- provider entry in the bank sync settings (`FinTS`)
+- `FintsInitialiseModal` — endpoint, BLZ, user id, PIN, product id/version and
+  optional TAN method, validated by a real dialog before it is stored
+- `FintsTanModal` — shown automatically when a sync reports `TAN_REQUIRED`;
+  submitting it retries the account
+- `fints.ts` — lists the bank's accounts and opens the shared account picker
+- `useLinkAccountFintsMutation`, account selection and the account-level
+  "reconnect" action
 
 ## The TAN, and why it is not a bug
 
 Atruvia demands SCA when a statement request reaches further back than roughly
 90 days. Requests inside that window need no TAN, which is what makes an
-automatic sync possible at all. The provider therefore has to:
+automatic sync possible at all. The provider therefore:
 
-- fetch incrementally (last run minus a small overlap), and
-- surface a TAN challenge when the window is too old, so the user can answer it
-  once and the provider continues.
+- fetches a recent window (80 days) and lets reconciliation find the known rows,
+- surfaces a TAN challenge when the bank asks for one, and
+- retries the same account once the TAN has been submitted.
 
-`actual-fints` already implements both behaviours and is the reference for this
-provider; `lib-fints` is the same protocol on the Node side.
+## Still to do
+
+1. **Tests.** Nothing here has run against a real bank yet. The first manual
+   run is the next step: configure the provider, link the three accounts and
+   compare the imported rows with the bank.
+2. **Balance for the account picker.** `/accounts` does not fetch balances; the
+   picker shows the account without one. The sync itself reports the closing
+   balance of the newest statement.
+3. **Pending card transactions.** Credit card statements are fetched with
+   `getCreditCardStatements`; whether the bank marks pending rows is untested.
+4. **TAN during setup.** If the bank demands a TAN for the first synchronize,
+   `/configure` reports it as an error; the route does not yet return the
+   challenge for the setup dialog to answer.

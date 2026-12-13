@@ -8,6 +8,7 @@ import type {
   CategoryEntity,
   SyncServerAkahuAccount,
   SyncServerEnableBankingAccount,
+  SyncServerFintsAccount,
   SyncServerGoCardlessAccount,
   SyncServerPluggyAiAccount,
   SyncServerSimpleFinAccount,
@@ -19,6 +20,7 @@ import { v4 as uuidv4 } from 'uuid';
 
 import { sync } from '#app/appSlice';
 import { useAccounts } from '#hooks/useAccounts';
+import { pushModal } from '#modals/modalsSlice';
 import { addNotification } from '#notifications/notificationsSlice';
 import { payeeQueries } from '#payees';
 import { useDispatch, useStore } from '#redux';
@@ -599,6 +601,46 @@ export function useLinkAccountEnableBankingMutation() {
   });
 }
 
+type LinkAccountFintsPayload = LinkAccountBasePayload & {
+  externalAccount: SyncServerFintsAccount;
+};
+
+export function useLinkAccountFintsMutation() {
+  const queryClient = useQueryClient();
+  const dispatch = useDispatch();
+  const { t } = useTranslation();
+
+  return useMutation({
+    mutationFn: async ({
+      externalAccount,
+      upgradingId,
+      offBudget,
+      startingDate,
+      startingBalance,
+    }: LinkAccountFintsPayload) => {
+      await send('fints-accounts-link', {
+        externalAccount,
+        upgradingId,
+        offBudget,
+        startingDate,
+        startingBalance,
+      });
+    },
+    onSuccess: () => {
+      invalidateQueries(queryClient);
+      invalidateQueries(queryClient, payeeQueries.lists());
+    },
+    onError: error => {
+      console.error('Error linking account to FinTS:', error);
+      dispatchErrorNotification(
+        dispatch,
+        t('There was an error linking the account to FinTS. Please try again.'),
+        error,
+      );
+    },
+  });
+}
+
 type SyncAccountsPayload = {
   id?: AccountEntity['id'] | undefined;
 };
@@ -777,6 +819,33 @@ function handleSyncResponse(
 
   // Dispatch errors (if any)
   errors.forEach(error => {
+    if (
+      'type' in error &&
+      error.type === 'SyncError' &&
+      error.category === 'TAN_REQUIRED'
+    ) {
+      // The statement is only pending, not failed: ask for the TAN and retry
+      // the same account once the bank accepted it.
+      dispatch(
+        pushModal({
+          modal: {
+            name: 'fints-tan',
+            options: {
+              accountId,
+              challenge: error.reason ?? '',
+              tanReference: error.code,
+              onSuccess: () => {
+                void send('accounts-bank-sync', { ids: [accountId] }).then(() =>
+                  invalidateQueries(queryClient),
+                );
+              },
+            },
+          },
+        }),
+      );
+      return;
+    }
+
     if ('type' in error && error.type === 'SyncError') {
       dispatch(
         addNotification({

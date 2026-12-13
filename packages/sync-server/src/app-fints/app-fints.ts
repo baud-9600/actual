@@ -3,15 +3,16 @@ import express from 'express';
 import type { Request, Response } from 'express';
 
 import { isAdmin } from '#account-db';
-import { SecretName, secretsService } from '#services/secrets-service';
 import { handleError } from '#app-gocardless/util/handle-error';
-import { requestLoggerMiddleware, validateSessionMiddleware } from '#util/middlewares';
-
+import { SecretName, secretsService } from '#services/secrets-service';
 import {
-  FintsError,
-  FintsService,
-  type FintsCredentials,
-} from './services/fints-service';
+  requestLoggerMiddleware,
+  validateSessionMiddleware,
+} from '#util/middlewares';
+import { validateGlobalBankSyncSession } from '#util/validate-budget-session';
+
+import { FintsError, FintsService } from './services/fints-service';
+import type { FintsCredentials } from './services/fints-service';
 
 const debug = createDebug('actual:fints:app');
 
@@ -26,16 +27,21 @@ app.use(express.json());
  * single HTTP request.
  */
 let service: FintsService | null = null;
+let serviceConfig: string | null = null;
 
 function getService(): FintsService {
-  if (service) {
-    return service;
-  }
   const stored = secretsService.get(SecretName.fints_credentials);
   if (!stored) {
+    service = null;
+    serviceConfig = null;
     throw new FintsError('FinTS is not configured');
   }
-  service = new FintsService(JSON.parse(stored) as FintsCredentials);
+  // Resetting the secret goes through the generic /secret route, which this
+  // router never sees; rebuilding on a changed blob keeps the two in step.
+  if (!service || serviceConfig !== stored) {
+    service = new FintsService(JSON.parse(stored) as FintsCredentials);
+    serviceConfig = stored;
+  }
   return service;
 }
 
@@ -45,12 +51,22 @@ function fail(res: Response, error: unknown) {
   res.send({ status: 'error', reason: message });
 }
 
+// Account routes first: a budget-scoped API key may use them, while setup and
+// status below keep requiring an ordinary session, as Enable Banking does.
+const bankSync = express.Router();
+bankSync.use(validateGlobalBankSyncSession);
+app.use(bankSync);
+
+app.use(validateSessionMiddleware);
+
 app.post(
   '/status',
   handleError(async (req: Request, res: Response) => {
     res.send({
       status: 'ok',
-      data: { configured: secretsService.get(SecretName.fints_credentials) != null },
+      data: {
+        configured: secretsService.get(SecretName.fints_credentials) != null,
+      },
     });
   }),
 );
@@ -80,10 +96,8 @@ app.post(
       const candidate = new FintsService(credentials);
       await candidate.accounts();
       service = candidate;
-      secretsService.set(
-        SecretName.fints_credentials,
-        JSON.stringify(credentials),
-      );
+      serviceConfig = JSON.stringify(credentials);
+      secretsService.set(SecretName.fints_credentials, serviceConfig);
       res.send({ status: 'ok', data: { configured: true } });
     } catch (error) {
       fail(res, error);
@@ -91,15 +105,14 @@ app.post(
   }),
 );
 
-const bankSync = express.Router();
-bankSync.use(validateSessionMiddleware);
-app.use(bankSync);
-
 bankSync.post(
   '/accounts',
   handleError(async (req: Request, res: Response) => {
     try {
-      res.send({ status: 'ok', data: { accounts: await getService().accounts() } });
+      res.send({
+        status: 'ok',
+        data: { accounts: await getService().accounts() },
+      });
     } catch (error) {
       fail(res, error);
     }
@@ -117,7 +130,11 @@ bankSync.post(
 
     try {
       const endDate = new Date().toISOString().slice(0, 10);
-      const result = await getService().transactions(accountUid, startDate, endDate);
+      const result = await getService().transactions(
+        accountUid,
+        startDate,
+        endDate,
+      );
       res.send({ status: 'ok', data: result });
     } catch (error) {
       fail(res, error);
@@ -135,7 +152,10 @@ bankSync.post(
     }
 
     try {
-      const result = await getService().submitTan(tanReference, String(tan ?? ''));
+      const result = await getService().submitTan(
+        tanReference,
+        String(tan ?? ''),
+      );
       res.send({ status: 'ok', data: result });
     } catch (error) {
       fail(res, error);

@@ -42,6 +42,10 @@ function BankSyncError(type: string, code: string, details?: object) {
   return { type: 'BankSyncError', category: type, code, details };
 }
 
+function FintsError(reason: string, category: string, code: string) {
+  return { type: 'BankSyncError', reason, category, code };
+}
+
 function makeSplitTransaction(trans, subtransactions) {
   // We need to calculate the final state of split transactions
   const { subtransactions: sub, ...parent } = recalculateSplit({
@@ -406,6 +410,45 @@ async function downloadEnableBankingTransactions(
     // `null` when the bank reported no balance. Normalize a missing field to
     // the same, so the strict null checks downstream cover both.
     startingBalance: startingBalance ?? null,
+  };
+}
+
+async function downloadFintsTransactions(acctId: string, since: string) {
+  const userToken = await asyncStorage.getItem('user-token');
+  if (!userToken) return;
+
+  logger.log('Pulling transactions from FinTS');
+
+  const res = await post(
+    getServer().FINTS_SERVER + '/transactions',
+    { accountUid: acctId, startDate: since },
+    { 'X-ACTUAL-TOKEN': userToken },
+    120000,
+  );
+
+  if (res?.status === 'error') {
+    throw FintsError(
+      String(res.reason ?? 'FinTS request failed'),
+      'ERROR',
+      'FINTS_ERROR',
+    );
+  }
+
+  const data = res?.data ?? res;
+  if (data?.tan) {
+    // Carries the challenge text and the reference the user's TAN belongs to;
+    // the client turns this into a TAN prompt and retries the sync.
+    throw FintsError(
+      String(data.tan.challenge ?? ''),
+      'TAN_REQUIRED',
+      String(data.tan.tanReference ?? ''),
+    );
+  }
+
+  return {
+    transactions: data?.transactions ?? [],
+    startingBalance:
+      data?.startingBalance == null ? null : Number(data.startingBalance),
   };
 }
 
@@ -1178,6 +1221,16 @@ async function processBankSyncDownload(
       );
       balanceToUse = Math.round(previousBalance);
     } else if (
+      acctRow.account_sync_source === 'fints' &&
+      currentBalance !== null
+    ) {
+      const previousBalance = transactions.reduce(
+        (total, trans) =>
+          total - amountToInteger(trans.transactionAmount.amount),
+        currentBalance,
+      );
+      balanceToUse = previousBalance;
+    } else if (
       acctRow.account_sync_source === 'enableBanking' &&
       currentBalance !== null
     ) {
@@ -1277,8 +1330,14 @@ export async function syncAccount(
 ) {
   const acctRow = await db.select('accounts', id);
 
+  // FinTS asks for a TAN when a statement request reaches further back than
+  // the bank's recent data range. Keep the window short; reconciliation finds
+  // the known rows anyway.
   const syncStartDate =
-    customStartingDate ?? (await getAccountSyncStartDate(id));
+    customStartingDate ??
+    (acctRow.account_sync_source === 'fints'
+      ? monthUtils.subDays(monthUtils.currentDay(), 80)
+      : await getAccountSyncStartDate(id));
   const oldestTransaction = await getAccountOldestTransaction(id);
   const newAccount = oldestTransaction == null;
 
@@ -1306,6 +1365,8 @@ export async function syncAccount(
       syncStartDate,
       newAccount,
     );
+  } else if (acctRow.account_sync_source === 'fints') {
+    download = await downloadFintsTransactions(acctId, syncStartDate);
   } else if (acctRow.account_sync_source === 'enableBanking') {
     const bankRow = await db.select('banks', acctRow.bank);
     download = await downloadEnableBankingTransactions(

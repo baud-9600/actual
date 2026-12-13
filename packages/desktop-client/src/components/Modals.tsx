@@ -52,6 +52,8 @@ import { EnvelopeBudgetMonthMenuModal } from './modals/EnvelopeBudgetMonthMenuMo
 import { EnvelopeBudgetSummaryModal } from './modals/EnvelopeBudgetSummaryModal';
 import { EnvelopeGroupBudgetMenuModal } from './modals/EnvelopeGroupBudgetMenuModal';
 import { EnvelopeIncomeBalanceMenuModal } from './modals/EnvelopeIncomeBalanceMenuModal';
+import { FintsInitialiseModal } from './modals/FintsInitialiseModal';
+import { FintsTanModal } from './modals/FintsTanModal';
 import { FixEncryptionKeyModal } from './modals/FixEncryptionKeyModal';
 import { GoalTemplateModal } from './modals/GoalTemplateModal';
 import { GoCardlessExternalMsgModal } from './modals/GoCardlessExternalMsgModal';
@@ -226,6 +228,12 @@ export function Modals() {
 
         case 'enablebanking-init':
           return <EnableBankingInitialiseModal key={key} {...modal.options} />;
+
+        case 'fints-init':
+          return <FintsInitialiseModal key={key} {...modal.options} />;
+
+        case 'fints-tan':
+          return <FintsTanModal key={key} {...modal.options} />;
 
         case 'enablebanking-external-msg':
           return <EnableBankingExternalMsgModal key={key} {...modal.options} />;

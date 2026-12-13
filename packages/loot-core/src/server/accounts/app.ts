@@ -34,6 +34,7 @@ import type {
   ImportTransactionEntity,
   SyncServerAkahuAccount,
   SyncServerEnableBankingAccount,
+  SyncServerFintsAccount,
   SyncServerGoCardlessAccount,
   SyncServerPluggyAiAccount,
   SyncServerSimpleFinAccount,
@@ -62,6 +63,7 @@ export type AccountHandlers = {
   'pluggyai-accounts-link': typeof linkPluggyAiAccount;
   'akahu-accounts-link': typeof linkAkahuAccount;
   'enablebanking-accounts-link': typeof linkEnableBankingAccount;
+  'fints-accounts-link': typeof linkFintsAccount;
   'account-create': typeof createAccount;
   'account-close': typeof closeAccount;
   'account-reopen': typeof reopenAccount;
@@ -81,6 +83,10 @@ export type AccountHandlers = {
   'enablebanking-poll-auth': typeof enableBankingPollAuth;
   'enablebanking-poll-auth-stop': typeof stopEnableBankingPollAuth;
   'enablebanking-configure': typeof enableBankingConfigure;
+  'fints-status': typeof fintsStatus;
+  'fints-configure': typeof fintsConfigure;
+  'fints-accounts': typeof fintsAccounts;
+  'fints-submit-tan': typeof fintsSubmitTan;
   'simplefin-accounts': typeof simpleFinAccounts;
   'pluggyai-accounts': typeof pluggyAiAccounts;
   'akahu-accounts': typeof akahuAccounts;
@@ -552,6 +558,98 @@ async function linkEnableBankingAccount({
   });
 
   return 'ok';
+}
+
+async function linkFintsAccount({
+  externalAccount,
+  upgradingId,
+  offBudget = false,
+  startingDate,
+  startingBalance,
+}: LinkAccountBaseParams & {
+  externalAccount: SyncServerFintsAccount;
+}) {
+  let id: string | undefined;
+
+  const institution = {
+    // FinTS reports the bank, not a session; keep the name nullable like the
+    // other providers so the client can localize the fallback.
+    name: externalAccount.institution ?? null,
+  };
+
+  const bank = await link.findOrCreateBank(
+    institution,
+    externalAccount.account_id,
+  );
+
+  if (upgradingId) {
+    const accRow = await db.first<db.DbAccount>(
+      'SELECT * FROM accounts WHERE id = ?',
+      [upgradingId],
+    );
+
+    if (!accRow) {
+      throw new Error(`Account with ID ${upgradingId} not found.`);
+    }
+
+    id = accRow.id;
+    await db.update('accounts', {
+      id,
+      account_id: externalAccount.account_id,
+      bank: bank.id,
+      account_sync_source: 'fints',
+    });
+  } else {
+    id = uuidv4();
+    await db.insertWithUUID('accounts', {
+      id,
+      account_id: externalAccount.account_id,
+      name: externalAccount.name,
+      official_name: externalAccount.name,
+      bank: bank.id,
+      offbudget: offBudget ? 1 : 0,
+      account_sync_source: 'fints',
+    });
+    await db.insertPayee({
+      name: '',
+      transfer_acct: id,
+    });
+  }
+
+  if (id == null) {
+    throw new Error('id was not assigned in linkFintsAccount');
+  }
+
+  try {
+    const syncRes = await bankSync.syncAccount(
+      undefined,
+      undefined,
+      id,
+      externalAccount.account_id,
+      bank.bank_id,
+      startingDate,
+      startingBalance,
+    );
+    await handleSyncResponse(syncRes, id);
+  } catch (error) {
+    // The account is linked either way. When the first fetch reaches further
+    // back than the bank allows without approval, the next sync asks for the
+    // TAN; failing the whole link here would only make the user start over.
+    if (!isTanRequired(error)) {
+      throw error;
+    }
+  }
+
+  connection.send('sync-event', {
+    type: 'success',
+    tables: ['transactions', 'accounts'],
+  });
+
+  return 'ok';
+}
+
+function isTanRequired(error: unknown): boolean {
+  return isBankSyncError(error) && error.category === 'TAN_REQUIRED';
 }
 
 async function createAccount({
@@ -1319,6 +1417,100 @@ async function enableBankingConfigure(config: {
   });
 }
 
+async function fintsStatus() {
+  const userToken = await asyncStorage.getItem('user-token');
+
+  if (!userToken) {
+    return { error: 'unauthorized' };
+  }
+
+  const serverConfig = getServer();
+  if (!serverConfig) {
+    throw new Error('Failed to get server config.');
+  }
+
+  return post(
+    serverConfig.FINTS_SERVER + '/status',
+    {},
+    { 'X-ACTUAL-TOKEN': userToken },
+  );
+}
+
+async function fintsConfigure(credentials: {
+  bankUrl: string;
+  bankId: string;
+  userId: string;
+  pin: string;
+  productId: string;
+  productVersion?: string;
+  tanMethod?: string;
+}) {
+  const userToken = await asyncStorage.getItem('user-token');
+
+  if (!userToken) {
+    return { error: 'unauthorized' };
+  }
+
+  const serverConfig = getServer();
+  if (!serverConfig) {
+    throw new Error('Failed to get server config.');
+  }
+
+  return post(
+    serverConfig.FINTS_SERVER + '/configure',
+    { credentials },
+    {
+      'X-ACTUAL-TOKEN': userToken,
+    },
+  );
+}
+
+async function fintsAccounts() {
+  const userToken = await asyncStorage.getItem('user-token');
+
+  if (!userToken) {
+    return { error: 'unauthorized' };
+  }
+
+  const serverConfig = getServer();
+  if (!serverConfig) {
+    throw new Error('Failed to get server config.');
+  }
+
+  return post(
+    serverConfig.FINTS_SERVER + '/accounts',
+    {},
+    { 'X-ACTUAL-TOKEN': userToken },
+    60000,
+  );
+}
+
+async function fintsSubmitTan({
+  tanReference,
+  tan,
+}: {
+  tanReference: string;
+  tan: string;
+}) {
+  const userToken = await asyncStorage.getItem('user-token');
+
+  if (!userToken) {
+    return { error: 'unauthorized' };
+  }
+
+  const serverConfig = getServer();
+  if (!serverConfig) {
+    throw new Error('Failed to get server config.');
+  }
+
+  return post(
+    serverConfig.FINTS_SERVER + '/tan',
+    { tanReference, tan },
+    { 'X-ACTUAL-TOKEN': userToken },
+    60000,
+  );
+}
+
 async function getGoCardlessBanks(country: string) {
   const userToken = await asyncStorage.getItem('user-token');
 
@@ -1429,6 +1621,8 @@ type SyncError =
       message: string;
       category: string;
       code: string;
+      /** Human text from the provider, e.g. a TAN challenge. */
+      reason?: string;
     }
   | {
       accountId: AccountEntity['id'];
@@ -1470,6 +1664,21 @@ function handleSyncError(
       return {
         ...syncError,
         message: `Failed syncing account ${acct.name}. Rate limit exceeded. Please try again later.`,
+      };
+    }
+
+    if (err.category === 'TAN_REQUIRED') {
+      return {
+        ...syncError,
+        reason: err.reason,
+        message: `Account "${acct.name}" needs a TAN: ${err.reason || 'the bank asks for approval.'}`,
+      };
+    }
+
+    if (err.reason) {
+      return {
+        ...syncError,
+        message: `Failed syncing account "${acct.name}": ${err.reason}`,
       };
     }
 
@@ -1900,6 +2109,7 @@ app.method('simplefin-accounts-link', linkSimpleFinAccount);
 app.method('pluggyai-accounts-link', linkPluggyAiAccount);
 app.method('akahu-accounts-link', linkAkahuAccount);
 app.method('enablebanking-accounts-link', linkEnableBankingAccount);
+app.method('fints-accounts-link', linkFintsAccount);
 app.method('account-create', mutator(undoable(createAccount)));
 app.method('account-close', mutator(closeAccount));
 app.method('account-reopen', mutator(undoable(reopenAccount)));
@@ -1919,6 +2129,10 @@ app.method('enablebanking-complete-auth', enableBankingCompleteAuth);
 app.method('enablebanking-poll-auth', enableBankingPollAuth);
 app.method('enablebanking-poll-auth-stop', stopEnableBankingPollAuth);
 app.method('enablebanking-configure', enableBankingConfigure);
+app.method('fints-status', fintsStatus);
+app.method('fints-configure', fintsConfigure);
+app.method('fints-accounts', fintsAccounts);
+app.method('fints-submit-tan', fintsSubmitTan);
 app.method('simplefin-accounts', simpleFinAccounts);
 app.method('pluggyai-accounts', pluggyAiAccounts);
 app.method('akahu-accounts', akahuAccounts);
