@@ -21,6 +21,7 @@ export const SecretName = {
   akahu_appToken: 'akahu_appToken',
   enablebanking_applicationId: 'enablebanking_applicationId',
   enablebanking_secretKey: 'enablebanking_secretKey',
+  fints_credentials: 'fints_credentials',
 };
 
 function getSecretKey(name: string, fileId: string | null) {
