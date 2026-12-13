@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 type FakeClient = {
   config: {
     availableTanMethods: Array<{ id: number; name: string }>;
+    selectedTanMethod?: { id: number };
     selectTanMethod: (id: number) => void;
     bankingInformation: { upd: { bankAccounts: unknown[] } };
   };
@@ -37,6 +38,7 @@ vi.mock('lib-fints', () => {
         availableTanMethods: [{ id: 962, name: 'SmartTAN manuell' }],
         selectTanMethod: (id: number) => {
           selected = id;
+          this.config.selectedTanMethod = { id };
         },
         bankingInformation: { upd: { bankAccounts: [account] } },
       };

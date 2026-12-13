@@ -165,6 +165,27 @@ export class FintsService {
       client.config.selectTanMethod(match.id);
     } else if (methods.length === 1 && methods[0]) {
       client.config.selectTanMethod(methods[0].id);
+    } else if (methods.length > 1) {
+      throw new FintsError(
+        `The bank offers several TAN methods (${methods
+          .map(entry => `${entry.id} (${entry.name})`)
+          .join(', ')}); set tanMethod in the credentials.`,
+      );
+    }
+
+    // The first dialog only carries the bank parameters; the account list
+    // (UPD) arrives with the next dialog under the selected TAN method.
+    if (client.config.selectedTanMethod) {
+      const second = await client.synchronize();
+      if (second.requiresTan) {
+        this.rememberTan(second, { kind: 'synchronize' });
+        throw new FintsError(
+          `The bank asks for a TAN to register this client: ${
+            second.tanChallenge ?? 'no challenge text'
+          }`,
+        );
+      }
+      this.assert(second, 'synchronize');
     }
   }
 
@@ -232,12 +253,13 @@ export class FintsService {
   ): Promise<StatementResponse> {
     const start = new Date(`${from}T00:00:00Z`);
     const end = new Date(`${to}T23:59:59Z`);
-    const isCreditCard = /creditcard/i.test(String(account.accountType ?? ''));
-    if (isCreditCard && this.bank.canGetCreditCardStatements(account)) {
-      return this.bank.getCreditCardStatements(account, start, end);
-    }
+    // Atruvia exposes a credit card through the ordinary statement command and
+    // does not support DKKKU, so account statements come first.
     if (this.bank.canGetAccountStatements(account)) {
       return this.bank.getAccountStatements(account, start, end);
+    }
+    if (this.bank.canGetCreditCardStatements(account)) {
+      return this.bank.getCreditCardStatements(account, start, end);
     }
     throw new FintsError(
       `the bank does not offer statements for ${this.describe(account).uid}`,
