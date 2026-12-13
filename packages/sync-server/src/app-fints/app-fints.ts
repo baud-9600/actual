@@ -109,10 +109,17 @@ bankSync.post(
   '/accounts',
   handleError(async (req: Request, res: Response) => {
     try {
-      res.send({
-        status: 'ok',
-        data: { accounts: await getService().accounts() },
-      });
+      // The client keys the picker on `account_id`, while the service names
+      // the same value `uid`; translate at the boundary.
+      const accounts = (await getService().accounts()).map(account => ({
+        account_id: account.uid,
+        name: account.name,
+        institution: account.institution,
+        iban: account.iban,
+        accountNumber: account.accountNumber,
+        type: account.type,
+      }));
+      res.send({ status: 'ok', data: { accounts } });
     } catch (error) {
       fail(res, error);
     }
